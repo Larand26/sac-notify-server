@@ -13,7 +13,13 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   const inicio = Date.now();
   res.on("finish", () => {
     const fn = res.statusCode >= 500 ? logger.error : res.statusCode >= 400 ? logger.warn : logger.info;
-    fn("HTTP", `${req.method} ${req.originalUrl} -> ${res.statusCode} (${Date.now() - inicio}ms)`);
+    const ms = Date.now() - inicio;
+    fn("HTTP", `${req.method} ${req.originalUrl} → ${res.statusCode} (${ms}ms)`, {
+      metodo: req.method,
+      rota: req.originalUrl,
+      status: res.statusCode,
+      ms,
+    });
   });
   next();
 });

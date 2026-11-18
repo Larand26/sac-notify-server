@@ -2,32 +2,38 @@ import app from "./app";
 import http from "http";
 import { Server } from "socket.io";
 import { logger } from "./logger";
-import { pedidosPendentes } from "./routes";
+import { carregarFila, filaPersistente, pedidosAguardando, registrarCliente } from "./fila";
+import { entregarPendentes, iniciarEntrega } from "./entrega";
+import { duracao, motivoLegivel, navegador, rotulo } from "./util";
 
-// Railway envia SIGTERM ao reiniciar/fazer deploy: pedidos aguardando o atraso se perdem
+// Railway envia SIGTERM ao reiniciar/fazer deploy
 for (const sinal of ["SIGTERM", "SIGINT"] as const) {
   process.on(sinal, () => {
-    const pendentes = pedidosPendentes();
-    if (pendentes.length) {
+    const aguardando = pedidosAguardando().length;
+    if (aguardando && !filaPersistente) {
       logger.error(
-        "Server",
-        `Servidor encerrando (${sinal}) com ${pendentes.length} pedido(s) aguardando — NÃO serão notificados`,
-        pendentes,
+        "Servidor",
+        `Encerrando (${sinal}) com ${aguardando} pedido(s) aguardando — sem volume, eles serão PERDIDOS`,
       );
     } else {
-      logger.info("Server", `Servidor encerrando (${sinal})`);
+      logger.info(
+        "Servidor",
+        `Encerrando (${sinal})${aguardando ? ` — ${aguardando} pedido(s) aguardando serão retomados ao reiniciar` : ""}`,
+      );
     }
     process.exit(0);
   });
 }
 
 process.on("unhandledRejection", (reason) => {
-  logger.error("Process", "Promise rejeitada sem tratamento", reason);
+  logger.error("Processo", "Promise rejeitada sem tratamento", reason);
 });
 process.on("uncaughtException", (err) => {
-  logger.error("Process", "Exceção não tratada — encerrando processo", err);
+  logger.error("Processo", "Exceção não tratada — encerrando processo", err);
   process.exit(1);
 });
+
+carregarFila();
 
 const server = http.createServer(app);
 
@@ -36,72 +42,92 @@ const io = new Server(server, {
     origin: "*",
     methods: ["GET", "POST"],
   },
-  pingInterval: 5000,
-  pingTimeout: 7000,
+  // Valores padrão do Socket.io: tolera travadas curtas do navegador/worker em segundo plano.
+  // Uma conexão morta leva até ~45s para ser detectada, mas a fila reenvia o que for perdido.
+  pingInterval: 25000,
+  pingTimeout: 20000,
 });
 
 app.set("io", io);
+iniciarEntrega(io);
 
 io.engine.on("connection_error", (err: { code: number; message: string; context?: unknown }) => {
-  logger.error("Socket.io", `Erro de conexão (code=${err.code}): ${err.message}`, err.context);
+  logger.error("Conexão", `Erro ao aceitar conexão (code=${err.code}): ${err.message}`, {
+    contexto: err.context,
+  });
 });
 
 // Controla períodos em que NENHUMA extensão está conectada
 let semClientesDesde: number | null = Date.now();
 
+function totalConectados() {
+  return io.of("/").sockets.size;
+}
+
 io.on("connection", (socket) => {
   const connectedAt = Date.now();
+  const auth = (socket.handshake.auth ?? {}) as { clientId?: unknown; versao?: unknown };
+  const clientId =
+    typeof auth.clientId === "string" && auth.clientId.length <= 64 ? auth.clientId : undefined;
+  const versao = typeof auth.versao === "string" ? auth.versao.slice(0, 20) : undefined;
   const ip =
     (socket.handshake.headers["x-forwarded-for"] as string | undefined)?.split(",")[0]?.trim() ??
     socket.handshake.address;
-  const userAgent = socket.handshake.headers["user-agent"] ?? "desconhecido";
 
   socket.data.ip = ip;
-  socket.data.userAgent = userAgent;
+  socket.data.navegador = navegador(socket.handshake.headers["user-agent"]);
+  socket.data.clientId = clientId;
+  socket.data.versao = versao;
   socket.data.connectedAt = connectedAt;
-  socket.data.lastPongAt = connectedAt;
+  socket.data.ultimoSinalEm = connectedAt;
+  socket.data.emVoo = new Set<string>();
 
-  // Cada "pong" é a resposta da extensão ao ping do servidor (a cada 5s)
+  // "pong" responde ao ping do servidor; "keepalive" é enviado pela extensão a cada 20s
   socket.conn.on("packet", (packet: { type: string }) => {
-    if (packet.type === "pong") socket.data.lastPongAt = Date.now();
+    if (packet.type === "pong") socket.data.ultimoSinalEm = Date.now();
+  });
+  socket.on("keepalive", () => {
+    socket.data.ultimoSinalEm = Date.now();
   });
 
-  logger.info("Socket.io", `Cliente conectado: socket=${socket.id} ip=${ip}`, {
-    userAgent,
-    transport: socket.conn.transport.name,
-    totalConectados: io.of("/").sockets.size,
+  const nome = rotulo(socket);
+  const novo = clientId ? registrarCliente(clientId, { versao, navegador: socket.data.navegador }).novo : false;
+
+  logger.info("Conexão", `${nome} conectou${novo ? " (primeira vez)" : ""}`, {
+    extensao: nome,
+    versao: versao ?? "antiga, sem fila",
+    ip,
+    socket: socket.id,
+    conectadas: totalConectados(),
   });
 
   if (semClientesDesde !== null) {
-    logger.info(
-      "Socket.io",
-      `Primeira extensão conectada após ${Math.round((connectedAt - semClientesDesde) / 1000)}s sem nenhuma conectada`,
-    );
+    logger.info("Conexão", `Primeira extensão conectada após ${duracao(connectedAt - semClientesDesde)} sem nenhuma`);
     semClientesDesde = null;
   }
 
+  entregarPendentes(socket, "conexao");
+
   socket.on("disconnect", (reason) => {
-    const restantes = io.of("/").sockets.size;
-    logger.warn(
-      "Socket.io",
-      `Cliente desconectado: socket=${socket.id} ip=${ip} — motivo: ${reason}`,
-      {
-        duracaoSeg: Math.round((Date.now() - connectedAt) / 1000),
-        ultimoPongHaSeg: Math.round((Date.now() - socket.data.lastPongAt) / 1000),
-        totalConectados: restantes,
-      },
-    );
+    const restantes = totalConectados();
+    logger.warn("Conexão", `${nome} desconectou: ${motivoLegivel(reason)}`, {
+      extensao: nome,
+      motivo: reason,
+      ficouConectada: duracao(Date.now() - connectedAt),
+      ultimoSinalHa: duracao(Date.now() - socket.data.ultimoSinalEm),
+      conectadas: restantes,
+    });
     if (restantes === 0) {
       semClientesDesde = Date.now();
-      logger.error("Socket.io", "Nenhuma extensão conectada agora — pedidos enviados enquanto isso serão perdidos");
+      logger.warn("Conexão", "Nenhuma extensão conectada — novos pedidos ficam na fila até alguma reconectar");
     }
   });
 
   socket.on("error", (err) => {
-    logger.error("Socket.io", `Erro no socket ${socket.id} (ip=${ip})`, err);
+    logger.error("Conexão", `Erro no socket de ${nome}`, err);
   });
 });
 
 server.listen(3000, () => {
-  logger.info("Server", "🚀 Servidor a correr na porta 3000");
+  logger.info("Servidor", "Servidor rodando na porta 3000");
 });
