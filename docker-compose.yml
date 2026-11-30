@@ -5,10 +5,15 @@ services:
     restart: unless-stopped
     ports:
       - "3004:3004"
+    # LOGS_ENABLED, LOGS_API_URL, LOGS_INGEST_KEY etc. (ver .env.example)
+    env_file:
+      - path: .env
+        required: false
     environment:
       PORT: 3004
       DATA_DIR: /app/data
       TZ: America/Sao_Paulo
+      LOGS_ENVIRONMENT: production
       # NOTIFY_DELAY_MS: 300000      # atraso antes de notificar (padrão 5 min)
       # FILA_RETENCAO_MS: 259200000  # retenção da fila (padrão 72h)
       # LOG_FORMAT: json             # json | texto (padrão texto)

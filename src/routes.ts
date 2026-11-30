@@ -5,6 +5,7 @@ import { logger } from "./logger";
 import { agendarPedido, NOTIFY_DELAY_MS } from "./entrega";
 import { resumoFila, type OrderData } from "./fila";
 import { duracao, tagPedido } from "./util";
+import { comLog, correlacaoPedido, LogExecution } from "./logsPainel";
 
 const routes = Router();
 
@@ -35,6 +36,16 @@ routes.get("/status", (req: Request, res: Response) => {
 routes.post("/magento/webhook", (req: Request, res: Response) => {
   const orderData = (req.body ?? {}) as Partial<OrderData>;
   const tag = tagPedido(orderData);
+  const log = new LogExecution("sac-notify-webhook-pedido", {
+    correlationId: correlacaoPedido(orderData),
+    twoPhase: false,
+    metadata: {
+      incrementId: orderData.incrementId,
+      orderId: orderData.orderId,
+      statusMagento: orderData.status,
+      atrasoSeg: Math.round(NOTIFY_DELAY_MS / 1000),
+    },
+  });
 
   const faltando = (["orderId", "incrementId", "customerName"] as const).filter(
     (k) => orderData[k] === undefined || orderData[k] === null || orderData[k] === "",
@@ -45,10 +56,43 @@ routes.post("/magento/webhook", (req: Request, res: Response) => {
       contentType: req.headers["content-type"],
       corpo: orderData,
     });
+    log.set({ camposAusentes: faltando });
+    log.event("magento.webhook.validar", {
+      level: "warn",
+      status: "campos_ausentes",
+      metadata: { camposAusentes: faltando },
+    });
   }
 
-  const { pedido, situacao } = agendarPedido(orderData);
+  let resultado: ReturnType<typeof agendarPedido>;
+  try {
+    resultado = comLog(log, () => agendarPedido(orderData));
+  } catch (err) {
+    void log.fail(err, `Falha ao agendar pedido ${tag}`);
+    throw err;
+  }
+  const { pedido, situacao } = resultado;
   const atraso = duracao(NOTIFY_DELAY_MS);
+  const enviarEm = new Date(pedido.liberarEm).toISOString();
+
+  log.set({ situacao, enviarEm });
+  log.event("fila.pedido.agendar", {
+    level: situacao === "ja_enviado" ? "warn" : "info",
+    status: situacao,
+    metadata: { enviarEm },
+  });
+  void log.finish({
+    // Reenvio de pedido já notificado é esperado: não é alerta de execução
+    status: faltando.length ? "warning" : "success",
+    message:
+      situacao === "ja_enviado"
+        ? `Pedido ${tag} recebido de novo, mas já foi notificado — ignorado`
+        : faltando.length
+          ? `Pedido ${tag} recebido com ${faltando.length} campo(s) ausente(s): ${faltando.join(", ")}`
+          : situacao === "reagendado"
+            ? `Pedido ${tag} recebido de novo — espera reiniciada (${atraso})`
+            : `Pedido ${tag} recebido — notifica em ${atraso}`,
+  });
 
   if (situacao === "ja_enviado") {
     logger.warn("Webhook", `Pedido ${tag} recebido de novo, mas já foi notificado — ignorado`, {

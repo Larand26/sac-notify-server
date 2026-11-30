@@ -4,6 +4,7 @@ import cors from "cors";
 import routes from "./routes";
 import helmet from "helmet";
 import { logger } from "./logger";
+import { logOnce } from "./logsPainel";
 
 const app = express();
 app.use(helmet());
@@ -37,6 +38,15 @@ app.use(routes);
 // Erros (ex.: JSON inválido no corpo do webhook)
 app.use((err: Error & { status?: number }, req: Request, res: Response, _next: NextFunction) => {
   logger.error("HTTP", `Erro em ${req.method} ${req.originalUrl}: ${err.message}`, err);
+  // Corpo inválido nunca chega à rota: registra aqui para o webhook não falhar em silêncio
+  if (req.path === "/magento/webhook" && err.status && err.status < 500) {
+    void logOnce("sac-notify-webhook-pedido", {
+      status: "error",
+      error: err,
+      message: `Webhook rejeitado (${err.status}): ${err.message}`,
+      metadata: { rota: req.path, httpStatus: err.status },
+    });
+  }
   res.status(err.status ?? 500).json({ success: false, message: err.message });
 });
 

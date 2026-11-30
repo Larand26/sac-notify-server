@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { logger } from "./logger";
 import { tagPedido } from "./util";
+import { currentLog, logOnce } from "./logsPainel";
 
 export type OrderData = {
   orderId: string;
@@ -60,8 +61,42 @@ export function carregarFila() {
     }
   } catch (err) {
     logger.error("Fila", "Falha ao ler a fila salva — começando vazia", err);
+    falhaAoCarregar = (err as Error)?.message ?? String(err);
   }
   limparAntigos();
+}
+
+let falhaAoCarregar: string | undefined;
+
+/** Estado da fila após carregar (para o log de início do servidor) */
+export function estadoInicialFila() {
+  return {
+    arquivo: ARQUIVO,
+    pedidosNaFila: pedidos.size,
+    pedidosAguardando: pedidosAguardando().length,
+    extensoesConhecidas: clientes.size,
+    falhaAoCarregar,
+  };
+}
+
+// Falha de disco tende a se repetir a cada gravação: no painel, no máximo 1 registro a cada 15 min
+const INTERVALO_ALERTA_SALVAR_MS = 15 * 60 * 1000;
+let ultimoAlertaSalvar = 0;
+
+function alertarFalhaSalvar(err: unknown) {
+  const log = currentLog();
+  if (log) {
+    log.error("fila.salvar", err, { arquivo: ARQUIVO });
+    return;
+  }
+  if (Date.now() - ultimoAlertaSalvar < INTERVALO_ALERTA_SALVAR_MS) return;
+  ultimoAlertaSalvar = Date.now();
+  void logOnce("sac-notify-servidor", {
+    status: "error",
+    error: err,
+    message: `Falha ao salvar a fila em disco: ${(err as Error)?.message ?? err}`,
+    metadata: { arquivo: ARQUIVO },
+  });
 }
 
 function salvar() {
@@ -75,6 +110,7 @@ function salvar() {
     fs.renameSync(tmp, ARQUIVO);
   } catch (err) {
     logger.error("Fila", "Falha ao salvar a fila em disco", err);
+    alertarFalhaSalvar(err);
   }
 }
 

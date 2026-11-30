@@ -1,9 +1,11 @@
+import "dotenv/config";
 import app from "./app";
 import http from "http";
 import { Server } from "socket.io";
 import { logger } from "./logger";
-import { carregarFila, pedidosAguardando, registrarCliente } from "./fila";
-import { entregarPendentes, iniciarEntrega } from "./entrega";
+import { carregarFila, estadoInicialFila, pedidosAguardando, registrarCliente } from "./fila";
+import { logOnce } from "./logsPainel";
+import { entregarPendentes, iniciarEntrega, NOTIFY_DELAY_MS } from "./entrega";
 import { duracao, motivoLegivel, navegador, rotulo } from "./util";
 
 const PORTA = Number(process.env.PORT ?? 3004);
@@ -22,10 +24,23 @@ for (const sinal of ["SIGTERM", "SIGINT"] as const) {
 
 process.on("unhandledRejection", (reason) => {
   logger.error("Processo", "Promise rejeitada sem tratamento", reason);
+  void logOnce("sac-notify-servidor", {
+    status: "error",
+    error: reason,
+    message: `Promise rejeitada sem tratamento: ${(reason as Error)?.message ?? reason}`,
+    metadata: { tipo: "unhandledRejection", porta: PORTA },
+  });
 });
 process.on("uncaughtException", (err) => {
   logger.error("Processo", "Exceção não tratada — encerrando processo", err);
-  process.exit(1);
+  // Espera o envio ao painel (no máximo 3s) antes de encerrar
+  const envio = logOnce("sac-notify-servidor", {
+    status: "error",
+    error: err,
+    message: `Exceção não tratada — encerrando processo: ${err.name}: ${err.message}`,
+    metadata: { tipo: "uncaughtException", porta: PORTA },
+  });
+  void Promise.race([envio, new Promise((r) => setTimeout(r, 3000))]).finally(() => process.exit(1));
 });
 
 carregarFila();
@@ -125,4 +140,17 @@ io.on("connection", (socket) => {
 
 server.listen(PORTA, () => {
   logger.info("Servidor", `Servidor rodando na porta ${PORTA}`);
+  const fila = estadoInicialFila();
+  void logOnce("sac-notify-servidor", {
+    status: fila.falhaAoCarregar ? "warning" : "success",
+    message: fila.falhaAoCarregar
+      ? `Servidor iniciado na porta ${PORTA}, mas a fila salva não pôde ser lida — começou vazia`
+      : `Servidor iniciado na porta ${PORTA} — ${fila.pedidosNaFila} pedido(s) na fila, ${fila.pedidosAguardando} aguardando`,
+    metadata: {
+      porta: PORTA,
+      ...fila,
+      atrasoSeg: Math.round(NOTIFY_DELAY_MS / 1000),
+      versaoNode: process.version,
+    },
+  });
 });
