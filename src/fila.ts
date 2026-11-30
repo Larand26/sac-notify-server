@@ -36,13 +36,9 @@ type Cliente = {
 const RETENCAO_MS = Number(process.env.FILA_RETENCAO_MS ?? 72 * 3600 * 1000);
 const CLIENTE_EXPIRA_MS = 30 * 24 * 3600 * 1000;
 
-// Na Railway, use um volume (RAILWAY_VOLUME_MOUNT_PATH) para a fila sobreviver a deploys.
-const VOLUME = process.env.RAILWAY_VOLUME_MOUNT_PATH;
-const NA_RAILWAY = Boolean(process.env.RAILWAY_ENVIRONMENT_NAME ?? process.env.RAILWAY_ENVIRONMENT);
-const DATA_DIR = process.env.DATA_DIR ?? VOLUME ?? path.resolve("data");
+// No Docker, DATA_DIR aponta para um volume (/app/data) para a fila sobreviver a reinícios do container.
+const DATA_DIR = process.env.DATA_DIR ?? path.resolve("data");
 const ARQUIVO = path.join(DATA_DIR, "fila.json");
-
-export const filaPersistente = !NA_RAILWAY || Boolean(VOLUME ?? process.env.DATA_DIR);
 
 const pedidos = new Map<string, Pedido>();
 const clientes = new Map<string, Cliente>();
@@ -64,12 +60,6 @@ export function carregarFila() {
     }
   } catch (err) {
     logger.error("Fila", "Falha ao ler a fila salva — começando vazia", err);
-  }
-  if (!filaPersistente) {
-    logger.warn(
-      "Fila",
-      "Sem volume na Railway: a fila é perdida a cada deploy/reinício. Adicione um volume ao serviço.",
-    );
   }
   limparAntigos();
 }
@@ -178,7 +168,7 @@ export function pedidosAguardando(): Pedido[] {
 export function resumoFila() {
   const todos = [...pedidos.values()];
   return {
-    filaPersistente,
+    arquivoFila: ARQUIVO,
     pedidosAguardando: todos
       .filter((p) => !p.liberado)
       .map((p) => ({ pedido: tagPedido(p.dados), enviarEm: new Date(p.liberarEm).toISOString() })),

@@ -2,25 +2,20 @@ import app from "./app";
 import http from "http";
 import { Server } from "socket.io";
 import { logger } from "./logger";
-import { carregarFila, filaPersistente, pedidosAguardando, registrarCliente } from "./fila";
+import { carregarFila, pedidosAguardando, registrarCliente } from "./fila";
 import { entregarPendentes, iniciarEntrega } from "./entrega";
 import { duracao, motivoLegivel, navegador, rotulo } from "./util";
 
-// Railway envia SIGTERM ao reiniciar/fazer deploy
+const PORTA = Number(process.env.PORT ?? 3004);
+
+// O Docker envia SIGTERM ao parar/reiniciar o container (docker stop / compose down)
 for (const sinal of ["SIGTERM", "SIGINT"] as const) {
   process.on(sinal, () => {
     const aguardando = pedidosAguardando().length;
-    if (aguardando && !filaPersistente) {
-      logger.error(
-        "Servidor",
-        `Encerrando (${sinal}) com ${aguardando} pedido(s) aguardando — sem volume, eles serão PERDIDOS`,
-      );
-    } else {
-      logger.info(
-        "Servidor",
-        `Encerrando (${sinal})${aguardando ? ` — ${aguardando} pedido(s) aguardando serão retomados ao reiniciar` : ""}`,
-      );
-    }
+    logger.info(
+      "Servidor",
+      `Encerrando (${sinal})${aguardando ? ` — ${aguardando} pedido(s) aguardando serão retomados ao reiniciar` : ""}`,
+    );
     process.exit(0);
   });
 }
@@ -128,6 +123,6 @@ io.on("connection", (socket) => {
   });
 });
 
-server.listen(3000, () => {
-  logger.info("Servidor", "Servidor rodando na porta 3000");
+server.listen(PORTA, () => {
+  logger.info("Servidor", `Servidor rodando na porta ${PORTA}`);
 });

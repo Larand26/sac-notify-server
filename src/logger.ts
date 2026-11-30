@@ -2,13 +2,10 @@ import chalk from "chalk";
 
 type Level = "info" | "warn" | "error";
 
-// Na Railway os logs saem em JSON de uma linha: ela usa "level" para colorir/filtrar
-// e "message" como texto principal; os demais campos viram atributos pesquisáveis
-// (ex.: @pedido:000015011 ou @level:error). Localmente saem em texto colorido.
-// LOG_FORMAT=json|texto força um dos formatos.
-const JSON_LOGS = process.env.LOG_FORMAT
-  ? process.env.LOG_FORMAT === "json"
-  : Boolean(process.env.RAILWAY_ENVIRONMENT_NAME ?? process.env.RAILWAY_ENVIRONMENT);
+// Por padrão os logs saem em texto (colorido quando há terminal).
+// LOG_FORMAT=json gera JSON de uma linha ("level", "message" + atributos),
+// útil para coletores de log (Loki, Graylog etc.).
+const JSON_LOGS = process.env.LOG_FORMAT === "json";
 
 function normalizar(data: unknown): Record<string, unknown> {
   if (data === undefined || data === null) return {};
